@@ -387,7 +387,7 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 // skillStorageConfig keeps historical GCS archives on their original provider
 // when an operator moves the general document bucket to S3.
 func skillStorageConfig(cfg daemonConfig) gcs.Config {
-	general := os.Getenv("STORAGE_BACKEND")
+	general := cmp.Or(os.Getenv("STORAGE_BACKEND"), "gcs")
 	bucket := os.Getenv("SKILL_STORAGE_BUCKET")
 	legacyBucket, legacyEndpoint := os.Getenv("GCS_SKILL_BUCKET"), os.Getenv("GCS_SKILL_ENDPOINT")
 	backend := os.Getenv("SKILL_STORAGE_BACKEND")
@@ -437,13 +437,10 @@ func initArgusWorker(ctx context.Context, cfg daemonConfig, clamScanner *scanner
 	}
 
 	// Open the archive store used for this worker's tenant-bound reads.
-	var gcsClient *gcs.Client
-	if store := skillStorageConfig(cfg); store.Bucket != "" {
-		gcsClient, err = gcs.NewClient(ctx, store)
-		if err != nil {
-			_ = redisClient.Close()
-			return nil, fmt.Errorf("creating gcs client: %w", err)
-		}
+	gcsClient, err := gcs.NewClient(ctx, skillStorageConfig(cfg))
+	if err != nil {
+		_ = redisClient.Close()
+		return nil, fmt.Errorf("opening skill archive storage: %w", err)
 	}
 
 	// Create Trivy scanner for Argus (local mode).
@@ -493,9 +490,7 @@ func initArgusWorker(ctx context.Context, cfg daemonConfig, clamScanner *scanner
 	)
 	if err != nil {
 		_ = redisClient.Close()
-		if gcsClient != nil {
-			_ = gcsClient.Close()
-		}
+		_ = gcsClient.Close()
 		return nil, fmt.Errorf("creating argus worker: %w", err)
 	}
 

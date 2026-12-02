@@ -32,6 +32,12 @@ func TestSkillStorageProviderMigration(t *testing.T) {
 	if current.Backend != "s3" || current.Bucket != "new-skills" || current.Endpoint != "https://objects.example" || current.CredentialsFile != "" {
 		t.Fatal("explicit S3 skills inherited a GCS setting")
 	}
+	t.Setenv("SKILL_STORAGE_BUCKET", "")
+	t.Setenv("STORAGE_BACKEND", "gcs")
+	missing := skillStorageConfig(daemonConfig{GCSDownloadDir: t.TempDir()})
+	if missing.Validate() == nil {
+		t.Fatal("S3 skills must have a bucket for their configured provider")
+	}
 }
 
 func TestDaemonConfig_TrivyCacheFields(t *testing.T) {
