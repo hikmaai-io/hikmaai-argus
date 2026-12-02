@@ -71,8 +71,8 @@ type TaskMessage struct {
 	// ParentTaskID is the Redis task reference for tracing.
 	ParentTaskID string `json:"parent_task_id"`
 
-	// GCSURI is the GCS path to the skill archive.
-	// Format: gs://bucket/org_id/skills/sha256.zip
+	// GCSURI is the historical queue field for a private skill archive.
+	// The configured provider accepts gs:// or s3:// and pins the bucket and tenant.
 	GCSURI string `json:"gcs_uri"`
 
 	// Scanners is the list of scanners to run (e.g., ["trivy", "clamav"]).
