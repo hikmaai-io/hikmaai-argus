@@ -405,9 +405,23 @@ func initArgusWorker(ctx context.Context, cfg daemonConfig, clamScanner *scanner
 
 	// Create GCS client.
 	var gcsClient *gcs.Client
-	if cfg.GCSBucket != "" {
+	bucket := os.Getenv("SKILL_STORAGE_BUCKET")
+	if bucket == "" {
+		bucket = cfg.GCSBucket
+	}
+	if bucket == "" {
+		bucket = os.Getenv("GCS_SKILL_BUCKET")
+	}
+	if bucket == "" {
+		bucket = os.Getenv("STORAGE_BUCKET")
+	}
+	backend := os.Getenv("SKILL_STORAGE_BACKEND")
+	if backend == "" && os.Getenv("STORAGE_BACKEND") == "s3" {
+		backend = "s3"
+	}
+	if bucket != "" {
 		gcsClient, err = gcs.NewClient(ctx, gcs.Config{
-			Bucket:      cfg.GCSBucket,
+			Bucket: bucket, Backend: backend, Endpoint: os.Getenv("SKILL_STORAGE_ENDPOINT"), CredentialsFile: os.Getenv("SKILL_STORAGE_CREDENTIALS_FILE"),
 			DownloadDir: cfg.GCSDownloadDir,
 		})
 		if err != nil {

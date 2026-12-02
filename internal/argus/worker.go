@@ -1,5 +1,5 @@
 // ABOUTME: Argus worker orchestrator for processing scan tasks from Redis
-// ABOUTME: Downloads skills from GCS, runs scanners, updates state, publishes completion
+// ABOUTME: Downloads private skill archives, runs scanners, updates state, publishes completion
 
 package argus
 
@@ -339,8 +339,8 @@ func (w *Worker) processTask(ctx context.Context, logger *slog.Logger, task *Tas
 		return
 	}
 
-	// Download from GCS.
-	logger.Info("downloading skill from GCS", slog.String("gcs_uri", task.GCSURI))
+	// Read the archive from the configured bucket.
+	logger.Info("downloading skill archive", slog.String("gcs_uri", task.GCSURI))
 	downloadResult, err := w.gcsClient.DownloadFromURI(taskCtx, task.GCSURI, task.JobID)
 	if err != nil {
 		// Check if error is due to cancellation.
@@ -348,7 +348,7 @@ func (w *Worker) processTask(ctx context.Context, logger *slog.Logger, task *Tas
 			w.cancelTask(ctx, task.JobID)
 			return
 		}
-		logger.Error("downloading from GCS", slog.Any("error", err))
+		logger.Error("downloading skill archive", slog.Any("error", err))
 		w.failTask(ctx, task.JobID, fmt.Sprintf("download failed: %v", err))
 		return
 	}
