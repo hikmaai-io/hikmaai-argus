@@ -4,6 +4,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -382,6 +384,37 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	return nil
 }
 
+// skillStorageConfig keeps historical GCS archives on their original provider
+// when an operator moves the general document bucket to S3.
+func skillStorageConfig(cfg daemonConfig) gcs.Config {
+	general := os.Getenv("STORAGE_BACKEND")
+	bucket := os.Getenv("SKILL_STORAGE_BUCKET")
+	legacyBucket, legacyEndpoint := os.Getenv("GCS_SKILL_BUCKET"), os.Getenv("GCS_SKILL_ENDPOINT")
+	backend := os.Getenv("SKILL_STORAGE_BACKEND")
+	if backend == "" {
+		backend = "gcs"
+		if general == "s3" && legacyEndpoint == "" && (bucket != "" || legacyBucket == "") {
+			backend = "s3"
+		}
+	}
+	bucket = cmp.Or(bucket, cfg.GCSBucket)
+	endpoint, creds := os.Getenv("SKILL_STORAGE_ENDPOINT"), os.Getenv("SKILL_STORAGE_CREDENTIALS_FILE")
+	if backend == "gcs" {
+		bucket = cmp.Or(bucket, legacyBucket)
+		endpoint = cmp.Or(endpoint, legacyEndpoint)
+		creds = cmp.Or(creds, os.Getenv("GCS_SKILL_CREDENTIALS_FILE"))
+	}
+	if backend == general {
+		bucket = cmp.Or(bucket, os.Getenv("STORAGE_BUCKET"))
+		generalEndpoint := os.Getenv("STORAGE_ENDPOINT")
+		endpoint = cmp.Or(endpoint, generalEndpoint)
+		if backend == "gcs" && strings.TrimRight(endpoint, "/") == strings.TrimRight(generalEndpoint, "/") {
+			creds = cmp.Or(creds, os.Getenv("STORAGE_CREDENTIALS_FILE"))
+		}
+	}
+	return gcs.Config{Bucket: bucket, Backend: backend, Endpoint: endpoint, CredentialsFile: creds, DownloadDir: cfg.GCSDownloadDir}
+}
+
 // initArgusWorker initializes the Argus worker for Redis integration.
 func initArgusWorker(ctx context.Context, cfg daemonConfig, clamScanner *scanner.ClamAVScanner, logger *slog.Logger) (*argus.Worker, error) {
 	logger.Info("initializing Argus worker",
@@ -403,27 +436,10 @@ func initArgusWorker(ctx context.Context, cfg daemonConfig, clamScanner *scanner
 		return nil, fmt.Errorf("creating redis client: %w", err)
 	}
 
-	// Create GCS client.
+	// Open the archive store used for this worker's tenant-bound reads.
 	var gcsClient *gcs.Client
-	bucket := os.Getenv("SKILL_STORAGE_BUCKET")
-	if bucket == "" {
-		bucket = cfg.GCSBucket
-	}
-	if bucket == "" {
-		bucket = os.Getenv("GCS_SKILL_BUCKET")
-	}
-	if bucket == "" {
-		bucket = os.Getenv("STORAGE_BUCKET")
-	}
-	backend := os.Getenv("SKILL_STORAGE_BACKEND")
-	if backend == "" && os.Getenv("STORAGE_BACKEND") == "s3" {
-		backend = "s3"
-	}
-	if bucket != "" {
-		gcsClient, err = gcs.NewClient(ctx, gcs.Config{
-			Bucket: bucket, Backend: backend, Endpoint: os.Getenv("SKILL_STORAGE_ENDPOINT"), CredentialsFile: os.Getenv("SKILL_STORAGE_CREDENTIALS_FILE"),
-			DownloadDir: cfg.GCSDownloadDir,
-		})
+	if store := skillStorageConfig(cfg); store.Bucket != "" {
+		gcsClient, err = gcs.NewClient(ctx, store)
 		if err != nil {
 			_ = redisClient.Close()
 			return nil, fmt.Errorf("creating gcs client: %w", err)

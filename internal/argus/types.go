@@ -75,6 +75,9 @@ type TaskMessage struct {
 	// The configured provider accepts gs:// or s3:// and pins the bucket and tenant.
 	GCSURI string `json:"gcs_uri"`
 
+	// ArchiveSHA256 is the producing worker's SHA-256 of the raw ZIP bytes.
+	ArchiveSHA256 string `json:"archive_sha256,omitempty"`
+
 	// Scanners is the list of scanners to run (e.g., ["trivy", "clamav"]).
 	Scanners []string `json:"scanners"`
 

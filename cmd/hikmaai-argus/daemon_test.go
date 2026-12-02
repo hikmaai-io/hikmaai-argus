@@ -11,6 +11,29 @@ import (
 	"github.com/hikmaai-io/hikmaai-argus/internal/trivy"
 )
 
+func TestSkillStorageProviderMigration(t *testing.T) {
+	t.Setenv("SKILL_STORAGE_BACKEND", "")
+	t.Setenv("SKILL_STORAGE_BUCKET", "")
+	t.Setenv("SKILL_STORAGE_ENDPOINT", "")
+	t.Setenv("SKILL_STORAGE_CREDENTIALS_FILE", "")
+	t.Setenv("STORAGE_BACKEND", "s3")
+	t.Setenv("STORAGE_BUCKET", "documents")
+	t.Setenv("STORAGE_ENDPOINT", "https://objects.example")
+	t.Setenv("GCS_SKILL_BUCKET", "legacy")
+	t.Setenv("GCS_SKILL_ENDPOINT", "https://google.example")
+	t.Setenv("GCS_SKILL_CREDENTIALS_FILE", "/legacy/identity")
+	legacy := skillStorageConfig(daemonConfig{})
+	if legacy.Backend != "gcs" || legacy.Bucket != "legacy" || legacy.Endpoint != "https://google.example" || legacy.CredentialsFile != "/legacy/identity" {
+		t.Fatal("legacy GCS skills lost their binding during document migration")
+	}
+	t.Setenv("SKILL_STORAGE_BACKEND", "s3")
+	t.Setenv("SKILL_STORAGE_BUCKET", "new-skills")
+	current := skillStorageConfig(daemonConfig{})
+	if current.Backend != "s3" || current.Bucket != "new-skills" || current.Endpoint != "https://objects.example" || current.CredentialsFile != "" {
+		t.Fatal("explicit S3 skills inherited a GCS setting")
+	}
+}
+
 func TestDaemonConfig_TrivyCacheFields(t *testing.T) {
 	t.Parallel()
 

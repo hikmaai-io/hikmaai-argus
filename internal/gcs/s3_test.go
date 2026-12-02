@@ -2,10 +2,13 @@ package gcs
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -34,14 +37,15 @@ func TestS3SkillArchive(t *testing.T) {
 		t.Fatal("tenant scope mismatch")
 	}
 	for _, bad := range []string{"s3://other/owner/sample.zip", "gs://skills/owner/sample.zip", "s3://skills/owner/../other/sample.zip"} {
-		if _, err := c.DownloadFromURI(context.Background(), bad, "job"); err == nil {
+		if _, err := c.DownloadFromURI(context.Background(), bad, "job", ""); err == nil {
 			t.Fatalf("accepted %q", bad)
 		}
 	}
 	if calls.Load() != 0 {
 		t.Fatal("rejected URI reached the bucket")
 	}
-	result, err := c.DownloadFromURI(context.Background(), uri, "job")
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("benign fixture")))
+	result, err := c.DownloadFromURI(context.Background(), uri, "job", digest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,5 +55,34 @@ func TestS3SkillArchive(t *testing.T) {
 	}
 	if err := VerifyChecksum(result.LocalPath, result.Checksum); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := c.DownloadFromURI(context.Background(), uri, "mismatch", strings.Repeat("0", 64)); err == nil {
+		t.Fatal("expected a digest mismatch")
+	}
+	files, err := os.ReadDir(filepath.Join(c.downloadDir, "mismatch"))
+	if err != nil || len(files) != 0 {
+		t.Fatalf("mismatched bytes left on disk: %v, %v", files, err)
+	}
+}
+
+func TestCanonicalUploadVerifiesDigestForLegacyJob(t *testing.T) {
+	payload := "skill@2"
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(payload)))
+	client := &Client{
+		scheme: "gs", bucket: "skills", downloadDir: t.TempDir(),
+		openObject: func(context.Context, string) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(payload)), nil
+		},
+	}
+	uri := "gs://skills/org/skills/upload-sha256-" + digest + ".zip"
+	if _, err := client.DownloadFromURI(context.Background(), uri, "job", ""); err != nil {
+		t.Fatal(err)
+	}
+	payload += "-updated"
+	if _, err := client.DownloadFromURI(context.Background(), uri, "revision", ""); err == nil {
+		t.Fatal("expected the immutable key to bind the downloaded revision")
+	}
+	if _, err := client.DownloadFromURI(context.Background(), "gs://skills/org/plugin@2.zip", "legacy", ""); err != nil {
+		t.Fatalf("legacy versioned filename: %v", err)
 	}
 }

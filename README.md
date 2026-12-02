@@ -175,6 +175,8 @@ curl http://localhost:8080/api/v1/jobs/{job_id}
 
 For skill archives, set `SKILL_STORAGE_BACKEND` to `gcs` or `s3` and set `SKILL_STORAGE_BUCKET` to the private bucket Wasit uploads to. Argus accepts an archive only when its scheme, bucket and organization match its configuration and task. Existing GCS installations can continue using `--gcs-bucket` and `STORAGE_EMULATOR_HOST`.
 
+The optional Redis task field `archive_sha256` binds a scan to the producer's SHA-256 digest of the ZIP file. Argus checks the downloaded bytes before publishing the local file or starting a scanner. Newly uploaded content-addressed archives also carry this digest in their object key. Existing tasks with older object names remain readable.
+
 S3 uses the AWS SDK credential chain, including EKS workload identities. Grant Argus `s3:GetObject` on the skills bucket's object ARNs. Set `AWS_REGION` and, for local development, set `SKILL_STORAGE_ENDPOINT` to the LocalStack or fake GCS endpoint.
 
 

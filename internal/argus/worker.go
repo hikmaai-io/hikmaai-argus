@@ -341,7 +341,7 @@ func (w *Worker) processTask(ctx context.Context, logger *slog.Logger, task *Tas
 
 	// Read the archive from the configured bucket.
 	logger.Info("downloading skill archive", slog.String("gcs_uri", task.GCSURI))
-	downloadResult, err := w.gcsClient.DownloadFromURI(taskCtx, task.GCSURI, task.JobID)
+	downloadResult, err := w.gcsClient.DownloadFromURI(taskCtx, task.GCSURI, task.JobID, task.ArchiveSHA256)
 	if err != nil {
 		// Check if error is due to cancellation.
 		if w.isCancelled(taskCtx, cancelListener) {

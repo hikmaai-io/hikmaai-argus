@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"cloud.google.com/go/storage"
@@ -21,6 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"gocloud.dev/blob/s3blob"
 	"google.golang.org/api/option"
+	htransport "google.golang.org/api/transport/http"
 )
 
 // Config holds GCS client configuration.
@@ -54,10 +56,23 @@ type Config struct {
 // DefaultMaxDownloadSize bounds a single object download (500MB).
 const DefaultMaxDownloadSize = 500 * 1024 * 1024
 
+const digestPattern = "[0-9a-f]{64}"
+
+var (
+	archiveDigest = regexp.MustCompile("^" + digestPattern + "$")
+	uploadKey     = regexp.MustCompile("^[^/]+/skills/upload-sha256-(" + digestPattern + ")[.]zip$")
+)
+
 // Validate checks that required fields are set.
 func (c *Config) Validate() error {
-	if c.Bucket == "" {
-		return errors.New("bucket is required")
+	if c.Bucket == "" || strings.ContainsAny(c.Bucket, "/?#%@:\\ \t\r\n") {
+		return errors.New("a bare bucket name is required")
+	}
+	if c.Endpoint != "" {
+		u, err := url.Parse(c.Endpoint)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("invalid object storage endpoint")
+		}
 	}
 	if c.DownloadDir == "" {
 		return errors.New("download directory is required")
@@ -124,18 +139,21 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 	if cfg.Backend != "" && cfg.Backend != "gcs" {
 		return nil, fmt.Errorf("unknown skill storage backend %q", cfg.Backend)
 	}
-	endpoint := cfg.Endpoint
-	if endpoint == "" {
-		endpoint = cfg.EmulatorHost
+	emulator := cfg.EmulatorHost
+	if emulator == "" {
+		emulator = os.Getenv("STORAGE_EMULATOR_HOST")
 	}
-	if endpoint == "" {
-		endpoint = os.Getenv("STORAGE_EMULATOR_HOST")
-	}
-	if endpoint != "" {
-		if !strings.Contains(endpoint, "://") {
-			endpoint = "http://" + endpoint
+	if cfg.Endpoint != "" {
+		emulator = ""
+		if strings.HasPrefix(cfg.Endpoint, "http://") && cfg.CredentialsFile == "" {
+			emulator = cfg.Endpoint
 		}
-		c.emulatorHost = strings.TrimRight(endpoint, "/")
+	}
+	if emulator != "" {
+		if !strings.Contains(emulator, "://") {
+			emulator = "http://" + emulator
+		}
+		c.emulatorHost = strings.TrimSuffix(strings.TrimRight(emulator, "/"), "/storage/v1")
 		client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		c.openObject = func(ctx context.Context, key string) (io.ReadCloser, error) {
 			u := c.emulatorHost + "/storage/v1/b/" + url.PathEscape(c.bucket) + "/o/" + url.PathEscape(key) + "?alt=media"
@@ -158,6 +176,18 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 	var opts []option.ClientOption
 	if cfg.CredentialsFile != "" {
 		opts = append(opts, option.WithCredentialsFile(cfg.CredentialsFile))
+	}
+	if cfg.Endpoint != "" {
+		// Build the authenticated transport before calling storage.NewClient.
+		// A process-wide STORAGE_EMULATOR_HOST otherwise disables ADC even
+		// when this feature explicitly selects a different HTTPS endpoint.
+		endpoint := strings.TrimSuffix(strings.TrimRight(cfg.Endpoint, "/"), "/storage/v1") + "/storage/v1/"
+		opts = append(opts, option.WithScopes(storage.ScopeReadOnly), option.WithEndpoint(endpoint))
+		client, _, err := htransport.NewClient(ctx, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("configure authenticated GCS endpoint: %w", err)
+		}
+		opts = []option.ClientOption{option.WithHTTPClient(client), option.WithEndpoint(endpoint), storage.WithJSONReads()}
 	}
 	sdk, err := storage.NewClient(ctx, opts...)
 	if err != nil {
@@ -203,9 +233,20 @@ func (c *Client) IsEmulatorMode() bool {
 
 // Download downloads an object from GCS to the local filesystem.
 // The file is saved to DownloadDir/jobID/filename.
-func (c *Client) Download(ctx context.Context, objectPath, jobID string) (*DownloadResult, error) {
+func (c *Client) Download(ctx context.Context, objectPath, jobID, expectedSHA256 string) (*DownloadResult, error) {
 	if !validJobID(jobID) || !filepath.IsLocal(objectPath) || filepath.Clean(objectPath) != objectPath {
 		return nil, errors.New("invalid archive or job path")
+	}
+	// Wasit binds new uploads to their raw ZIP digest in the key. It is
+	// authoritative even for queue entries produced before archive_sha256.
+	if match := uploadKey.FindStringSubmatch(objectPath); match != nil {
+		if expectedSHA256 != "" && expectedSHA256 != match[1] {
+			return nil, errors.New("archive digest does not match the stored key")
+		}
+		expectedSHA256 = match[1]
+	}
+	if expectedSHA256 != "" && !archiveDigest.MatchString(expectedSHA256) {
+		return nil, errors.New("invalid archive SHA-256")
 	}
 	body, err := c.openObject(ctx, objectPath)
 	if err != nil {
@@ -231,17 +272,21 @@ func (c *Client) Download(ctx context.Context, objectPath, jobID string) (*Downl
 	if closeErr != nil {
 		return nil, closeErr
 	}
+	checksum := hex.EncodeToString(hash.Sum(nil))
+	if expectedSHA256 != "" && checksum != expectedSHA256 {
+		return nil, errors.New("downloaded archive SHA-256 mismatch")
+	}
 	dest := filepath.Join(dir, filepath.Base(objectPath))
 	if err = os.Rename(f.Name(), dest); err != nil {
 		return nil, err
 	}
-	return &DownloadResult{LocalPath: dest, Checksum: hex.EncodeToString(hash.Sum(nil)), Size: n}, nil
+	return &DownloadResult{LocalPath: dest, Checksum: checksum, Size: n}, nil
 }
 
 func validJobID(id string) bool { return filepath.IsLocal(id) && id != "." && filepath.Base(id) == id }
 
-// DownloadFromURI downloads an object using a gs:// URI.
-func (c *Client) DownloadFromURI(ctx context.Context, uri, jobID string) (*DownloadResult, error) {
+// DownloadFromURI downloads a tenant archive from the configured provider and bucket.
+func (c *Client) DownloadFromURI(ctx context.Context, uri, jobID, expectedSHA256 string) (*DownloadResult, error) {
 	scheme, bucket, objectPath, err := parseObjectURI(uri)
 	if err == nil && scheme != c.scheme {
 		return nil, errors.New("URI scheme does not match configured skill storage")
@@ -255,7 +300,7 @@ func (c *Client) DownloadFromURI(ctx context.Context, uri, jobID string) (*Downl
 		return nil, fmt.Errorf("bucket mismatch: URI has %q, client configured for %q", bucket, c.bucket)
 	}
 
-	return c.Download(ctx, objectPath, jobID)
+	return c.Download(ctx, objectPath, jobID, expectedSHA256)
 }
 
 // ParseGCSURI parses a gs:// URI into bucket and object path.
@@ -287,11 +332,11 @@ func ParseGCSURI(uri string) (bucket, object string, err error) {
 
 func parseObjectURI(uri string) (scheme, bucket, key string, err error) {
 	scheme, rest, ok := strings.Cut(uri, "://")
-	if !ok || (scheme != "gs" && scheme != "s3") || strings.ContainsAny(rest, "?#%@\\") {
+	if !ok || (scheme != "gs" && scheme != "s3") || strings.ContainsAny(rest, "?#%\\\r\n\x00") {
 		return "", "", "", errors.New("invalid skill archive URI")
 	}
 	bucket, key, ok = strings.Cut(rest, "/")
-	if !ok || bucket == "" || key == "" || !filepath.IsLocal(key) || filepath.Clean(key) != key {
+	if !ok || bucket == "" || strings.ContainsAny(bucket, "@: \t") || key == "" || !filepath.IsLocal(key) || filepath.Clean(key) != key {
 		return "", "", "", errors.New("invalid skill archive key")
 	}
 	return scheme, bucket, key, nil
