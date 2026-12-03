@@ -476,8 +476,8 @@ func TestWorker_ProcessTask_ArchiveSHA256(t *testing.T) {
 	if clam.calls.Load() != 0 {
 		t.Fatalf("scanner invoked %d times despite digest mismatch", clam.calls.Load())
 	}
-	if _, statErr := os.Stat(filepath.Join(downloadDir, badTask.JobID, "file.txt")); !os.IsNotExist(statErr) {
-		t.Fatal("tampered file was published on disk")
+	if entries, err := os.ReadDir(downloadDir); err != nil || len(entries) != 0 {
+		t.Fatalf("failed download left an attempt on disk: %v, %v", entries, err)
 	}
 	streams, err := redisClient.Redis().XRange(ctx, redisClient.PrefixedKey("argus_completion:"+badTask.JobID), "-", "+").Result()
 	if err != nil || len(streams) != 1 {
@@ -515,5 +515,18 @@ func TestWorker_ProcessTask_ArchiveSHA256(t *testing.T) {
 	}
 	if goodSig.Status != "completed" {
 		t.Fatalf("goodTask status = %q, want completed", goodSig.Status)
+	}
+	if entries, err := os.ReadDir(downloadDir); err != nil || len(entries) != 0 {
+		t.Fatalf("completed scan left an attempt on disk: %v, %v", entries, err)
+	}
+
+	// Retained downloads from two deliveries of the same job must stay independent.
+	worker.config.CleanupOnComplete = false
+	for range 2 {
+		worker.processTask(ctx, worker.logger, goodTask)
+	}
+	archives, err := filepath.Glob(filepath.Join(downloadDir, "*", "file.txt"))
+	if err != nil || len(archives) != 2 {
+		t.Fatalf("expected one verified archive per delivery, got %v, %v", archives, err)
 	}
 }

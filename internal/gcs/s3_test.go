@@ -39,7 +39,7 @@ func TestS3SkillArchive(t *testing.T) {
 	if !ValidateOrganizationPath(uri, "owner") || ValidateOrganizationPath(uri, "other") {
 		t.Fatal("tenant scope mismatch")
 	}
-	for _, bad := range []string{"s3://other/owner/sample.zip", "gs://skills/owner/sample.zip", "s3://skills/owner/../other/sample.zip"} {
+	for _, bad := range []string{"s3://other/owner/sample.zip", "gs://skills/owner/sample.zip", "s3://skills/owner/../other/sample.zip", "s3://skills/."} {
 		if _, err := c.DownloadFromURI(context.Background(), bad, "job"); err == nil {
 			t.Fatalf("accepted %q", bad)
 		}
@@ -57,6 +57,34 @@ func TestS3SkillArchive(t *testing.T) {
 	}
 	if err := VerifyChecksum(result.LocalPath, result.Checksum); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCanonicalUploadVerifiesDigestForLegacyJob(t *testing.T) {
+	payload := "skill@2"
+	sum := sha256.Sum256([]byte(payload))
+	digest := hex.EncodeToString(sum[:])
+	var reads int
+	client := &Client{
+		scheme: "gs", bucket: "skills", downloadDir: t.TempDir(),
+		openObject: func(context.Context, string) (io.ReadCloser, error) {
+			reads++
+			return io.NopCloser(strings.NewReader(payload)), nil
+		},
+	}
+	uri := "gs://skills/org/skills/upload-sha256-" + digest + ".zip"
+	if _, err := client.DownloadFromURIWithDigest(t.Context(), uri, "conflict", strings.Repeat("0", 64)); err == nil || reads != 0 {
+		t.Fatalf("conflicting producer and key digests must fail before storage access: reads=%d, err=%v", reads, err)
+	}
+	if _, err := client.DownloadFromURI(t.Context(), uri, "job"); err != nil {
+		t.Fatal(err)
+	}
+	payload += "-updated"
+	if _, err := client.DownloadFromURI(t.Context(), uri, "revision"); err == nil {
+		t.Fatal("expected the immutable key to bind the downloaded revision")
+	}
+	if _, err := client.DownloadFromURI(t.Context(), "gs://skills/org/plugin@2.zip", "legacy"); err != nil {
+		t.Fatalf("legacy versioned filename: %v", err)
 	}
 }
 
@@ -101,9 +129,9 @@ func TestDownloadFromURIWithDigest(t *testing.T) {
 	if _, err := os.Stat(dest); !os.IsNotExist(err) {
 		t.Fatalf("tampered archive was published at %s", dest)
 	}
-	entries, err := os.ReadDir(filepath.Join(downloadDir, "job-mismatch"))
-	if err == nil && len(entries) != 0 {
-		t.Fatalf("leftover temp files after digest mismatch: %d", len(entries))
+	entries, err := os.ReadDir(downloadDir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("expected no files or job directories after digest mismatch: %v, %v", entries, err)
 	}
 
 	// Matching digest succeeds and publishes the archive atomically.
@@ -124,7 +152,7 @@ func TestS3SkillArchive_AWSEndpointURLAndNormalizedBackend(t *testing.T) {
 	t.Setenv("AWS_REGION", "us-east-1")
 	t.Setenv("AWS_ACCESS_KEY_ID", "test")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
-	t.Setenv("AWS_ENDPOINT_URL_S3", "")
+	t.Setenv("AWS_ENDPOINT_URL_S3", " \t")
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/skills/owner/sample.zip" {
@@ -133,7 +161,7 @@ func TestS3SkillArchive_AWSEndpointURLAndNormalizedBackend(t *testing.T) {
 		_, _ = io.WriteString(w, "ok")
 	}))
 	defer server.Close()
-	t.Setenv("AWS_ENDPOINT_URL", server.URL)
+	t.Setenv("AWS_ENDPOINT_URL", " "+server.URL+" ")
 
 	c, err := NewClient(context.Background(), Config{
 		Backend:     " S3 ",
@@ -151,5 +179,27 @@ func TestS3SkillArchive_AWSEndpointURLAndNormalizedBackend(t *testing.T) {
 	}
 	if res.Size != 2 {
 		t.Fatalf("Size = %d, want 2", res.Size)
+	}
+}
+
+func TestCustomS3EndpointRejectsRedirect(t *testing.T) {
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/skills/org/archive.zip" {
+			t.Error("S3 client followed the storage redirect")
+			return
+		}
+		http.Redirect(w, r, "/redirected", http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	c, err := NewClient(t.Context(), Config{Backend: "s3", Bucket: "skills", Endpoint: server.URL, DownloadDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.DownloadFromURI(t.Context(), "s3://skills/org/archive.zip", "job"); err == nil {
+		t.Fatal("expected the custom endpoint redirect to be rejected")
 	}
 }

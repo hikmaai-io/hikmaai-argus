@@ -4,6 +4,7 @@
 package gcs
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -15,13 +16,16 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"cloud.google.com/go/storage"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"gocloud.dev/blob/s3blob"
 	"google.golang.org/api/option"
+	htransport "google.golang.org/api/transport/http"
 )
 
 // Config holds GCS client configuration.
@@ -55,10 +59,18 @@ type Config struct {
 // DefaultMaxDownloadSize bounds a single object download (500MB).
 const DefaultMaxDownloadSize = 500 * 1024 * 1024
 
+var uploadKey = regexp.MustCompile(`^[^/]+/skills/upload-sha256-([0-9a-f]{64})\.zip$`)
+
 // Validate checks that required fields are set.
 func (c *Config) Validate() error {
-	if c.Bucket == "" {
-		return errors.New("bucket is required")
+	if c.Bucket == "" || strings.ContainsAny(c.Bucket, "/?#%@:\\ \t\r\n") {
+		return errors.New("a bare bucket name is required")
+	}
+	if c.Endpoint != "" {
+		u, err := url.Parse(c.Endpoint)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("invalid object storage endpoint")
+		}
 	}
 	if c.DownloadDir == "" {
 		return errors.New("download directory is required")
@@ -90,31 +102,47 @@ type Client struct {
 }
 
 // NewClient creates a new GCS client.
-// When STORAGE_EMULATOR_HOST is set or EmulatorHost is configured,
-// the client uses HTTP directly to work around Go SDK limitations.
+// An explicit endpoint takes precedence over emulator settings. Emulators
+// use the JSON media endpoint directly.
 func NewClient(ctx context.Context, cfg Config) (*Client, error) {
+	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
+	cfg.Endpoint = strings.TrimSpace(cfg.Endpoint)
+	useEmulator := false
+	switch backend {
+	case "s3":
+		cfg.Endpoint = cmp.Or(cfg.Endpoint, strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL_S3")), strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL")))
+	case "", "gcs":
+		if cfg.Endpoint == "" {
+			cfg.Endpoint = cmp.Or(strings.TrimSpace(cfg.EmulatorHost), strings.TrimSpace(os.Getenv("STORAGE_EMULATOR_HOST")))
+			useEmulator = cfg.Endpoint != ""
+		}
+		// Older installations supplied the emulator as host:port.
+		if cfg.Endpoint != "" && !strings.Contains(cfg.Endpoint, "://") {
+			cfg.Endpoint = "http://" + cfg.Endpoint
+		}
+	default:
+		return nil, fmt.Errorf("unknown skill storage backend %q", cfg.Backend)
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 
 	c := &Client{bucket: cfg.Bucket, downloadDir: cfg.DownloadDir, maxDownloadSize: cfg.MaxDownloadSize, scheme: "gs"}
-	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
 	if backend == "s3" {
 		ac, err := awsconfig.LoadDefaultConfig(ctx)
 		if err != nil {
 			return nil, err
 		}
-		endpoint := cfg.Endpoint
-		if endpoint == "" {
-			endpoint = os.Getenv("AWS_ENDPOINT_URL_S3")
-		}
-		if endpoint == "" {
-			endpoint = os.Getenv("AWS_ENDPOINT_URL")
-		}
 		sdk := s3.NewFromConfig(ac, func(o *s3.Options) {
-			if endpoint != "" {
-				o.BaseEndpoint = &endpoint
+			if cfg.Endpoint != "" {
+				o.BaseEndpoint = &cfg.Endpoint
 				o.UsePathStyle = true
+				client := &http.Client{CheckRedirect: stopStorageRedirect}
+				if transport, ok := o.HTTPClient.(*awshttp.BuildableClient); ok {
+					client.Transport = transport.GetTransport()
+					client.Timeout = transport.GetTimeout()
+				}
+				o.HTTPClient = client
 			}
 		})
 		b, err := s3blob.OpenBucket(ctx, sdk, cfg.Bucket, nil)
@@ -126,22 +154,13 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 		c.closeBucket = b.Close
 		return c, nil
 	}
-	if backend != "" && backend != "gcs" {
-		return nil, fmt.Errorf("unknown skill storage backend %q", cfg.Backend)
-	}
-	endpoint := cfg.Endpoint
-	if endpoint == "" {
-		endpoint = cfg.EmulatorHost
-	}
-	if endpoint == "" {
-		endpoint = os.Getenv("STORAGE_EMULATOR_HOST")
-	}
-	if endpoint != "" {
-		if !strings.Contains(endpoint, "://") {
-			endpoint = "http://" + endpoint
+	scheme, _, _ := strings.Cut(cfg.Endpoint, "://")
+	if useEmulator || strings.EqualFold(scheme, "http") {
+		if cfg.CredentialsFile != "" {
+			return nil, errors.New("GCS credentials require an authenticated HTTPS endpoint, outside emulator mode")
 		}
-		c.emulatorHost = strings.TrimRight(endpoint, "/")
-		client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		c.emulatorHost = strings.TrimSuffix(strings.TrimRight(cfg.Endpoint, "/"), "/storage/v1")
+		client := &http.Client{CheckRedirect: stopStorageRedirect}
 		c.openObject = func(ctx context.Context, key string) (io.ReadCloser, error) {
 			u := c.emulatorHost + "/storage/v1/b/" + url.PathEscape(c.bucket) + "/o/" + url.PathEscape(key) + "?alt=media"
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -164,6 +183,19 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 	if cfg.CredentialsFile != "" {
 		opts = append(opts, option.WithCredentialsFile(cfg.CredentialsFile))
 	}
+	if cfg.Endpoint != "" {
+		// Build the authenticated transport before calling storage.NewClient.
+		// A process-wide STORAGE_EMULATOR_HOST otherwise disables ADC even
+		// when this feature explicitly selects a different HTTPS endpoint.
+		endpoint := strings.TrimSuffix(strings.TrimRight(cfg.Endpoint, "/"), "/storage/v1") + "/storage/v1/"
+		opts = append(opts, option.WithScopes(storage.ScopeReadOnly), option.WithEndpoint(endpoint))
+		client, _, err := htransport.NewClient(ctx, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("configure authenticated GCS endpoint: %w", err)
+		}
+		client.CheckRedirect = stopStorageRedirect
+		opts = []option.ClientOption{option.WithHTTPClient(client), option.WithEndpoint(endpoint), storage.WithJSONReads()}
+	}
 	sdk, err := storage.NewClient(ctx, opts...)
 	if err != nil {
 		return nil, err
@@ -174,6 +206,9 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 	c.closeBucket = sdk.Close
 	return c, nil
 }
+
+// Read objects only from the configured endpoint, including when using OAuth.
+func stopStorageRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 // limitedCopy copies from src to dst, failing if the source exceeds the
 // configured maxDownloadSize. Returns the number of bytes written.
@@ -213,23 +248,30 @@ func (c *Client) Download(ctx context.Context, objectPath, jobID string) (*Downl
 }
 
 func (c *Client) download(ctx context.Context, objectPath, jobID, expectedSHA256 string) (*DownloadResult, error) {
-	if !validJobID(jobID) || !filepath.IsLocal(objectPath) || filepath.Clean(objectPath) != objectPath {
+	if !validJobID(jobID) || objectPath == "." || !filepath.IsLocal(objectPath) || filepath.Clean(objectPath) != objectPath {
 		return nil, errors.New("invalid archive or job path")
 	}
 	if expectedSHA256 != "" && !isValidSHA256Hex(expectedSHA256) {
 		return nil, errors.New("invalid expected archive digest")
+	}
+	// Wasit places the raw ZIP digest in the object key, including for tasks
+	// that were queued before the producer started sending archive_sha256.
+	if match := uploadKey.FindStringSubmatch(objectPath); match != nil {
+		if expectedSHA256 != "" && expectedSHA256 != match[1] {
+			return nil, errors.New("archive digest does not match the stored key")
+		}
+		expectedSHA256 = match[1]
 	}
 	body, err := c.openObject(ctx, objectPath)
 	if err != nil {
 		return nil, fmt.Errorf("open skill archive: %w", err)
 	}
 	defer body.Close()
-	dir := filepath.Join(c.downloadDir, jobID)
-	if err = os.MkdirAll(dir, 0700); err != nil {
+	if err = os.MkdirAll(c.downloadDir, 0700); err != nil {
 		return nil, err
 	}
 	// Publish only a complete, verified file. Concurrent retries never share a partial file.
-	f, err := os.CreateTemp(dir, ".download-*")
+	f, err := os.CreateTemp(c.downloadDir, ".download-*")
 	if err != nil {
 		return nil, err
 	}
@@ -246,6 +288,10 @@ func (c *Client) download(ctx context.Context, objectPath, jobID, expectedSHA256
 	checksum := hex.EncodeToString(hash.Sum(nil))
 	if expectedSHA256 != "" && subtle.ConstantTimeCompare([]byte(checksum), []byte(expectedSHA256)) != 1 {
 		return nil, fmt.Errorf("archive digest mismatch: got %s, expected %s", checksum, expectedSHA256)
+	}
+	dir := filepath.Join(c.downloadDir, jobID)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
 	}
 	dest := filepath.Join(dir, filepath.Base(objectPath))
 	if err = os.Rename(f.Name(), dest); err != nil {
@@ -322,11 +368,11 @@ func ParseGCSURI(uri string) (bucket, object string, err error) {
 
 func parseObjectURI(uri string) (scheme, bucket, key string, err error) {
 	scheme, rest, ok := strings.Cut(uri, "://")
-	if !ok || (scheme != "gs" && scheme != "s3") || strings.ContainsAny(rest, "?#%@\\") {
+	if !ok || (scheme != "gs" && scheme != "s3") || strings.ContainsAny(rest, "?#%\\\r\n\x00") {
 		return "", "", "", errors.New("invalid skill archive URI")
 	}
 	bucket, key, ok = strings.Cut(rest, "/")
-	if !ok || bucket == "" || key == "" || !filepath.IsLocal(key) || filepath.Clean(key) != key {
+	if !ok || bucket == "" || strings.ContainsAny(bucket, "@: \t") || key == "." || !filepath.IsLocal(key) || filepath.Clean(key) != key {
 		return "", "", "", errors.New("invalid skill archive key")
 	}
 	return scheme, bucket, key, nil

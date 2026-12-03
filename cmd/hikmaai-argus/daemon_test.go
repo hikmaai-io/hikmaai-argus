@@ -4,6 +4,9 @@
 package main
 
 import (
+	"context"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -139,6 +142,26 @@ func TestNewDaemonCmd_TrivyFlags(t *testing.T) {
 	}
 }
 
+func TestDaemonRequiresStorageForEnabledWorker(t *testing.T) {
+	t.Setenv("SKILL_STORAGE_BACKEND", "s3")
+	t.Setenv("SKILL_STORAGE_BUCKET", "")
+	t.Setenv("STORAGE_BACKEND", "gcs")
+	previousLogger := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err := runDaemon(ctx, daemonConfig{
+		ArgusWorkerEnabled: true,
+		GCSBucket:          "legacy-gcs-bucket",
+		GCSDownloadDir:     t.TempDir(),
+		DataDir:            t.TempDir(),
+		HTTPAddr:           "127.0.0.1:0",
+	})
+	if err == nil || !strings.Contains(err.Error(), "a bare bucket name is required") {
+		t.Fatalf("expected startup to reject the unconfigured S3 skill bucket, got %v", err)
+	}
+}
+
 func TestResolveSkillStorageConfig(t *testing.T) {
 	t.Parallel()
 
@@ -148,6 +171,21 @@ func TestResolveSkillStorageConfig(t *testing.T) {
 		env  map[string]string
 		want gcs.Config
 	}{
+		{
+			name: "legacy GCS endpoint keeps the producer and consumer on GCS with a modern skill bucket",
+			env: map[string]string{
+				"STORAGE_BACKEND":        "s3",
+				"GCS_SKILL_ENDPOINT":     "https://legacy.example",
+				"SKILL_STORAGE_BUCKET":   "new-name",
+				"SKILL_STORAGE_ENDPOINT": "https://current.example",
+			},
+			want: gcs.Config{Backend: "gcs", Bucket: "new-name", Endpoint: "https://current.example"},
+		},
+		{
+			name: "unknown shared backend is preserved for startup validation",
+			env:  map[string]string{"STORAGE_BACKEND": "unsupported"},
+			want: gcs.Config{Backend: "unsupported"},
+		},
 		{
 			name: "explicit s3 skill bucket overrides gcs flag",
 			cfg:  daemonConfig{GCSBucket: "hikma-skills", GCSDownloadDir: "/tmp/dl"},
