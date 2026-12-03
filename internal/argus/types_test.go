@@ -99,6 +99,50 @@ func TestArgusTaskMessage_Validate(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "valid archive sha256",
+			msg: TaskMessage{
+				JobID:          "job-123",
+				OrganizationID: "org-789",
+				GCSURI:         "s3://bucket/org-789/skills/skill.zip",
+				ArchiveSHA256:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+				Scanners:       []string{"clamav"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "invalid archive sha256 short",
+			msg: TaskMessage{
+				JobID:          "job-123",
+				OrganizationID: "org-789",
+				GCSURI:         "s3://bucket/org-789/skills/skill.zip",
+				ArchiveSHA256:  "0123456789abcdef",
+				Scanners:       []string{"clamav"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid archive sha256 uppercase",
+			msg: TaskMessage{
+				JobID:          "job-123",
+				OrganizationID: "org-789",
+				GCSURI:         "s3://bucket/org-789/skills/skill.zip",
+				ArchiveSHA256:  "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+				Scanners:       []string{"clamav"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid archive sha256 non-hex",
+			msg: TaskMessage{
+				JobID:          "job-123",
+				OrganizationID: "org-789",
+				GCSURI:         "s3://bucket/org-789/skills/skill.zip",
+				ArchiveSHA256:  "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+				Scanners:       []string{"clamav"},
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -269,6 +313,7 @@ func TestTaskMessage_JSON(t *testing.T) {
 		OrganizationID: "org-789",
 		ParentTaskID:   "parent-001",
 		GCSURI:         "gs://bucket/org-789/skills/skill.zip",
+		ArchiveSHA256:  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		Scanners:       []string{"trivy", "clamav"},
 		RetryCount:     0,
 		TimeoutSeconds: 900,
@@ -294,6 +339,9 @@ func TestTaskMessage_JSON(t *testing.T) {
 	}
 	if got.GCSURI != msg.GCSURI {
 		t.Errorf("GCSURI = %q, want %q", got.GCSURI, msg.GCSURI)
+	}
+	if got.ArchiveSHA256 != msg.ArchiveSHA256 {
+		t.Errorf("ArchiveSHA256 = %q, want %q", got.ArchiveSHA256, msg.ArchiveSHA256)
 	}
 	if len(got.Scanners) != len(msg.Scanners) {
 		t.Errorf("Scanners length = %d, want %d", len(got.Scanners), len(msg.Scanners))
