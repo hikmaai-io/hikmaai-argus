@@ -341,7 +341,7 @@ func (w *Worker) processTask(ctx context.Context, logger *slog.Logger, task *Tas
 
 	// Read the archive from the configured bucket.
 	logger.Info("downloading skill archive", slog.String("gcs_uri", task.GCSURI))
-	downloadResult, err := w.gcsClient.DownloadFromURI(taskCtx, task.GCSURI, task.JobID)
+	downloadResult, err := w.gcsClient.DownloadFromURIWithDigest(taskCtx, task.GCSURI, task.JobID, task.ArchiveSHA256)
 	if err != nil {
 		// Check if error is due to cancellation.
 		if w.isCancelled(taskCtx, cancelListener) {
@@ -352,6 +352,11 @@ func (w *Worker) processTask(ctx context.Context, logger *slog.Logger, task *Tas
 		w.failTask(ctx, task.JobID, fmt.Sprintf("download failed: %v", err))
 		return
 	}
+	defer func() {
+		if w.config.CleanupOnComplete {
+			_ = w.gcsClient.CleanupJobDir(task.JobID)
+		}
+	}()
 
 	// Check for cancellation after download.
 	if w.isCancelled(taskCtx, cancelListener) {
@@ -413,11 +418,6 @@ func (w *Worker) processTask(ctx context.Context, logger *slog.Logger, task *Tas
 		status = "partial"
 	}
 	w.publishCompletion(ctx, task.JobID, status, results)
-
-	// Cleanup.
-	if w.config.CleanupOnComplete {
-		_ = w.gcsClient.CleanupJobDir(task.JobID)
-	}
 
 	elapsed := time.Since(startTime)
 	logger.Info("task completed",

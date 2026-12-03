@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -382,6 +383,88 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	return nil
 }
 
+// resolveSkillStorageConfig resolves skill archive storage settings from flags
+// and environment variables while keeping legacy GCS overrides scoped to GCS.
+func resolveSkillStorageConfig(cfg daemonConfig, getenv func(string) string) gcs.Config {
+	normalize := func(v string) string {
+		return strings.ToLower(strings.TrimSpace(v))
+	}
+
+	storageBackend := normalize(getenv("STORAGE_BACKEND"))
+	backend := normalize(getenv("SKILL_STORAGE_BACKEND"))
+	skillBucket := strings.TrimSpace(getenv("SKILL_STORAGE_BUCKET"))
+	legacyGCSBucket := strings.TrimSpace(getenv("GCS_SKILL_BUCKET"))
+	flagGCSBucket := strings.TrimSpace(cfg.GCSBucket)
+	skillEndpoint := strings.TrimSpace(getenv("SKILL_STORAGE_ENDPOINT"))
+	legacyGCSEndpoint := strings.TrimSpace(getenv("GCS_SKILL_ENDPOINT"))
+	skillCreds := strings.TrimSpace(getenv("SKILL_STORAGE_CREDENTIALS_FILE"))
+	legacyGCSCreds := strings.TrimSpace(getenv("GCS_SKILL_CREDENTIALS_FILE"))
+
+	if backend == "" {
+		switch {
+		case legacyGCSEndpoint != "":
+			backend = "gcs"
+		case storageBackend == "s3" && skillBucket == "" && (legacyGCSBucket != "" || flagGCSBucket != ""):
+			backend = "gcs"
+		case storageBackend == "s3":
+			backend = "s3"
+		default:
+			backend = "gcs"
+		}
+	}
+
+	bucket := skillBucket
+	if bucket == "" {
+		switch backend {
+		case "gcs":
+			if legacyGCSBucket != "" {
+				bucket = legacyGCSBucket
+			} else if flagGCSBucket != "" {
+				bucket = flagGCSBucket
+			} else if storageBackend == "" || storageBackend == "gcs" {
+				bucket = strings.TrimSpace(getenv("STORAGE_BUCKET"))
+			}
+		case "s3":
+			if storageBackend == "s3" {
+				bucket = strings.TrimSpace(getenv("STORAGE_BUCKET"))
+			}
+		}
+	}
+
+	sameProvider := storageBackend == backend || (storageBackend == "" && backend == "gcs")
+	generalEndpoint := ""
+	if sameProvider {
+		generalEndpoint = strings.TrimSpace(getenv("STORAGE_ENDPOINT"))
+	}
+
+	endpoint := skillEndpoint
+	if endpoint == "" && backend == "gcs" {
+		endpoint = legacyGCSEndpoint
+	}
+	if endpoint == "" {
+		endpoint = generalEndpoint
+	}
+
+	creds := ""
+	if backend == "gcs" {
+		creds = skillCreds
+		if creds == "" {
+			creds = legacyGCSCreds
+		}
+		if creds == "" && sameProvider && strings.TrimRight(endpoint, "/") == strings.TrimRight(generalEndpoint, "/") {
+			creds = strings.TrimSpace(getenv("STORAGE_CREDENTIALS_FILE"))
+		}
+	}
+
+	return gcs.Config{
+		Backend:         backend,
+		Bucket:          bucket,
+		Endpoint:        endpoint,
+		CredentialsFile: creds,
+		DownloadDir:     cfg.GCSDownloadDir,
+	}
+}
+
 // initArgusWorker initializes the Argus worker for Redis integration.
 func initArgusWorker(ctx context.Context, cfg daemonConfig, clamScanner *scanner.ClamAVScanner, logger *slog.Logger) (*argus.Worker, error) {
 	logger.Info("initializing Argus worker",
@@ -403,30 +486,14 @@ func initArgusWorker(ctx context.Context, cfg daemonConfig, clamScanner *scanner
 		return nil, fmt.Errorf("creating redis client: %w", err)
 	}
 
-	// Create GCS client.
+	// Create skill archive storage client.
 	var gcsClient *gcs.Client
-	bucket := os.Getenv("SKILL_STORAGE_BUCKET")
-	if bucket == "" {
-		bucket = cfg.GCSBucket
-	}
-	if bucket == "" {
-		bucket = os.Getenv("GCS_SKILL_BUCKET")
-	}
-	if bucket == "" {
-		bucket = os.Getenv("STORAGE_BUCKET")
-	}
-	backend := os.Getenv("SKILL_STORAGE_BACKEND")
-	if backend == "" && os.Getenv("STORAGE_BACKEND") == "s3" {
-		backend = "s3"
-	}
-	if bucket != "" {
-		gcsClient, err = gcs.NewClient(ctx, gcs.Config{
-			Bucket: bucket, Backend: backend, Endpoint: os.Getenv("SKILL_STORAGE_ENDPOINT"), CredentialsFile: os.Getenv("SKILL_STORAGE_CREDENTIALS_FILE"),
-			DownloadDir: cfg.GCSDownloadDir,
-		})
+	storageCfg := resolveSkillStorageConfig(cfg, os.Getenv)
+	if storageCfg.Bucket != "" {
+		gcsClient, err = gcs.NewClient(ctx, storageCfg)
 		if err != nil {
 			_ = redisClient.Close()
-			return nil, fmt.Errorf("creating gcs client: %w", err)
+			return nil, fmt.Errorf("creating skill storage client: %w", err)
 		}
 	}
 

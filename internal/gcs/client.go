@@ -6,6 +6,7 @@ package gcs
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -97,7 +98,8 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 	}
 
 	c := &Client{bucket: cfg.Bucket, downloadDir: cfg.DownloadDir, maxDownloadSize: cfg.MaxDownloadSize, scheme: "gs"}
-	if cfg.Backend == "s3" {
+	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
+	if backend == "s3" {
 		ac, err := awsconfig.LoadDefaultConfig(ctx)
 		if err != nil {
 			return nil, err
@@ -105,6 +107,9 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 		endpoint := cfg.Endpoint
 		if endpoint == "" {
 			endpoint = os.Getenv("AWS_ENDPOINT_URL_S3")
+		}
+		if endpoint == "" {
+			endpoint = os.Getenv("AWS_ENDPOINT_URL")
 		}
 		sdk := s3.NewFromConfig(ac, func(o *s3.Options) {
 			if endpoint != "" {
@@ -121,7 +126,7 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 		c.closeBucket = b.Close
 		return c, nil
 	}
-	if cfg.Backend != "" && cfg.Backend != "gcs" {
+	if backend != "" && backend != "gcs" {
 		return nil, fmt.Errorf("unknown skill storage backend %q", cfg.Backend)
 	}
 	endpoint := cfg.Endpoint
@@ -201,11 +206,18 @@ func (c *Client) IsEmulatorMode() bool {
 	return c.emulatorHost != ""
 }
 
-// Download downloads an object from GCS to the local filesystem.
+// Download downloads an object from the configured bucket to the local filesystem.
 // The file is saved to DownloadDir/jobID/filename.
 func (c *Client) Download(ctx context.Context, objectPath, jobID string) (*DownloadResult, error) {
+	return c.download(ctx, objectPath, jobID, "")
+}
+
+func (c *Client) download(ctx context.Context, objectPath, jobID, expectedSHA256 string) (*DownloadResult, error) {
 	if !validJobID(jobID) || !filepath.IsLocal(objectPath) || filepath.Clean(objectPath) != objectPath {
 		return nil, errors.New("invalid archive or job path")
+	}
+	if expectedSHA256 != "" && !isValidSHA256Hex(expectedSHA256) {
+		return nil, errors.New("invalid expected archive digest")
 	}
 	body, err := c.openObject(ctx, objectPath)
 	if err != nil {
@@ -216,7 +228,7 @@ func (c *Client) Download(ctx context.Context, objectPath, jobID string) (*Downl
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	// Publish only a complete file. Concurrent retries never share a partial file.
+	// Publish only a complete, verified file. Concurrent retries never share a partial file.
 	f, err := os.CreateTemp(dir, ".download-*")
 	if err != nil {
 		return nil, err
@@ -231,17 +243,40 @@ func (c *Client) Download(ctx context.Context, objectPath, jobID string) (*Downl
 	if closeErr != nil {
 		return nil, closeErr
 	}
+	checksum := hex.EncodeToString(hash.Sum(nil))
+	if expectedSHA256 != "" && subtle.ConstantTimeCompare([]byte(checksum), []byte(expectedSHA256)) != 1 {
+		return nil, fmt.Errorf("archive digest mismatch: got %s, expected %s", checksum, expectedSHA256)
+	}
 	dest := filepath.Join(dir, filepath.Base(objectPath))
 	if err = os.Rename(f.Name(), dest); err != nil {
 		return nil, err
 	}
-	return &DownloadResult{LocalPath: dest, Checksum: hex.EncodeToString(hash.Sum(nil)), Size: n}, nil
+	return &DownloadResult{LocalPath: dest, Checksum: checksum, Size: n}, nil
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func validJobID(id string) bool { return filepath.IsLocal(id) && id != "." && filepath.Base(id) == id }
 
-// DownloadFromURI downloads an object using a gs:// URI.
+// DownloadFromURI downloads an object using a gs:// or s3:// URI.
 func (c *Client) DownloadFromURI(ctx context.Context, uri, jobID string) (*DownloadResult, error) {
+	return c.DownloadFromURIWithDigest(ctx, uri, jobID, "")
+}
+
+// DownloadFromURIWithDigest downloads an object using a gs:// or s3:// URI and,
+// when expectedSHA256 is non-empty, verifies the SHA-256 digest before atomic publication.
+func (c *Client) DownloadFromURIWithDigest(ctx context.Context, uri, jobID, expectedSHA256 string) (*DownloadResult, error) {
 	scheme, bucket, objectPath, err := parseObjectURI(uri)
 	if err == nil && scheme != c.scheme {
 		return nil, errors.New("URI scheme does not match configured skill storage")
@@ -255,7 +290,7 @@ func (c *Client) DownloadFromURI(ctx context.Context, uri, jobID string) (*Downl
 		return nil, fmt.Errorf("bucket mismatch: URI has %q, client configured for %q", bucket, c.bucket)
 	}
 
-	return c.Download(ctx, objectPath, jobID)
+	return c.download(ctx, objectPath, jobID, expectedSHA256)
 }
 
 // ParseGCSURI parses a gs:// URI into bucket and object path.
