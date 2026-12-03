@@ -4,7 +4,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -244,6 +243,16 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	// Start worker.
 	workerCtx, workerCancel := context.WithCancel(ctx)
 	defer workerCancel()
+	shutdownCtx, stopSignals := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+	defer logger.Info("daemon stopped")
+	if cfg.ArgusWorkerEnabled {
+		stopArgusWorker, err := startArgusWorker(shutdownCtx, cfg, clamScanner, logger)
+		if err != nil {
+			return fmt.Errorf("starting Argus worker: %w", err)
+		}
+		defer stopArgusWorker()
+	}
 	worker.Start(workerCtx)
 	logger.Info("scan worker started", slog.Int("workers", scanConcurrency))
 
@@ -332,36 +341,19 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 		}
 	}
 
-	// Start Argus worker if enabled.
-	var argusWorker *argus.Worker
-	if cfg.ArgusWorkerEnabled {
-		var err error
-		argusWorker, err = initArgusWorker(workerCtx, cfg, clamScanner, logger)
-		if err != nil {
-			logger.Error("failed to initialize Argus worker", slog.String("error", err.Error()))
-		} else {
-			if err := argusWorker.Start(workerCtx); err != nil {
-				logger.Error("failed to start Argus worker", slog.String("error", err.Error()))
-			}
-		}
-	}
-
 	// TODO: Connect to NATS and start message handler.
 
 	// Wait for shutdown signal.
-	ctx, cancel := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
-
 	logger.Info("daemon ready, waiting for requests")
-	<-ctx.Done()
+	<-shutdownCtx.Done()
 
 	logger.Info("shutting down daemon")
 
 	// Graceful shutdown.
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer shutdownCancel()
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer httpCancel()
 
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+	if err := httpServer.Shutdown(httpCtx); err != nil {
 		logger.Warn("HTTP server shutdown error", slog.String("error", err.Error()))
 	}
 
@@ -371,57 +363,112 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 		dbUpdateService.Stop()
 	}
 
-	if argusWorker != nil {
-		argusWorker.Stop()
-	}
-
 	if trivyCache != nil {
 		trivyCache.Close()
 	}
 
-	logger.Info("daemon stopped")
-
 	return nil
 }
 
-// skillStorageConfig keeps historical GCS archives on their original provider
-// when an operator moves the general document bucket to S3.
-func skillStorageConfig(cfg daemonConfig) gcs.Config {
-	general := cmp.Or(os.Getenv("STORAGE_BACKEND"), "gcs")
-	bucket := os.Getenv("SKILL_STORAGE_BUCKET")
-	legacyBucket, legacyEndpoint := os.Getenv("GCS_SKILL_BUCKET"), os.Getenv("GCS_SKILL_ENDPOINT")
-	backend := os.Getenv("SKILL_STORAGE_BACKEND")
+// resolveSkillStorageConfig resolves skill archive storage settings from flags
+// and environment variables while keeping legacy GCS overrides scoped to GCS.
+func resolveSkillStorageConfig(cfg daemonConfig, getenv func(string) string) gcs.Config {
+	normalize := func(v string) string {
+		return strings.ToLower(strings.TrimSpace(v))
+	}
+
+	storageBackend := normalize(getenv("STORAGE_BACKEND"))
+	backend := normalize(getenv("SKILL_STORAGE_BACKEND"))
+	skillBucket := strings.TrimSpace(getenv("SKILL_STORAGE_BUCKET"))
+	legacyGCSBucket := strings.TrimSpace(getenv("GCS_SKILL_BUCKET"))
+	flagGCSBucket := strings.TrimSpace(cfg.GCSBucket)
+	skillEndpoint := strings.TrimSpace(getenv("SKILL_STORAGE_ENDPOINT"))
+	legacyGCSEndpoint := strings.TrimSpace(getenv("GCS_SKILL_ENDPOINT"))
+	skillCreds := strings.TrimSpace(getenv("SKILL_STORAGE_CREDENTIALS_FILE"))
+	legacyGCSCreds := strings.TrimSpace(getenv("GCS_SKILL_CREDENTIALS_FILE"))
+
 	if backend == "" {
-		backend = "gcs"
-		if general == "s3" && legacyEndpoint == "" && (bucket != "" || legacyBucket == "") {
+		switch {
+		case legacyGCSEndpoint != "":
+			backend = "gcs"
+		case storageBackend == "s3" && skillBucket == "" && (legacyGCSBucket != "" || flagGCSBucket != ""):
+			backend = "gcs"
+		case storageBackend == "s3":
 			backend = "s3"
+		case storageBackend == "" || storageBackend == "gcs" || storageBackend == "local" || legacyGCSBucket != "" || flagGCSBucket != "":
+			backend = "gcs"
+		default:
+			backend = storageBackend
 		}
 	}
-	bucket = cmp.Or(bucket, cfg.GCSBucket)
-	endpoint, creds := os.Getenv("SKILL_STORAGE_ENDPOINT"), os.Getenv("SKILL_STORAGE_CREDENTIALS_FILE")
+
+	bucket := skillBucket
+	if bucket == "" {
+		switch backend {
+		case "gcs":
+			if legacyGCSBucket != "" {
+				bucket = legacyGCSBucket
+			} else if flagGCSBucket != "" {
+				bucket = flagGCSBucket
+			} else if storageBackend == "" || storageBackend == "gcs" {
+				bucket = strings.TrimSpace(getenv("STORAGE_BUCKET"))
+			}
+		case "s3":
+			if storageBackend == "s3" {
+				bucket = strings.TrimSpace(getenv("STORAGE_BUCKET"))
+			}
+		}
+	}
+
+	sameProvider := storageBackend == backend || (storageBackend == "" && backend == "gcs")
+	generalEndpoint := ""
+	if sameProvider {
+		generalEndpoint = strings.TrimSpace(getenv("STORAGE_ENDPOINT"))
+	}
+
+	endpoint := skillEndpoint
+	if endpoint == "" && backend == "gcs" {
+		endpoint = legacyGCSEndpoint
+	}
+	if endpoint == "" {
+		endpoint = generalEndpoint
+	}
+
+	creds := ""
 	if backend == "gcs" {
-		bucket = cmp.Or(bucket, legacyBucket)
-		endpoint = cmp.Or(endpoint, legacyEndpoint)
-		creds = cmp.Or(creds, os.Getenv("GCS_SKILL_CREDENTIALS_FILE"))
-	}
-	if backend == general {
-		bucket = cmp.Or(bucket, os.Getenv("STORAGE_BUCKET"))
-		generalEndpoint := os.Getenv("STORAGE_ENDPOINT")
-		endpoint = cmp.Or(endpoint, generalEndpoint)
-		if backend == "gcs" && strings.TrimRight(endpoint, "/") == strings.TrimRight(generalEndpoint, "/") {
-			creds = cmp.Or(creds, os.Getenv("STORAGE_CREDENTIALS_FILE"))
+		creds = skillCreds
+		if creds == "" {
+			creds = legacyGCSCreds
+		}
+		if creds == "" && sameProvider && strings.TrimRight(endpoint, "/") == strings.TrimRight(generalEndpoint, "/") {
+			creds = strings.TrimSpace(getenv("STORAGE_CREDENTIALS_FILE"))
 		}
 	}
-	return gcs.Config{Bucket: bucket, Backend: backend, Endpoint: endpoint, CredentialsFile: creds, DownloadDir: cfg.GCSDownloadDir}
+
+	return gcs.Config{
+		Backend:         backend,
+		Bucket:          bucket,
+		Endpoint:        endpoint,
+		CredentialsFile: creds,
+		DownloadDir:     cfg.GCSDownloadDir,
+	}
 }
 
-// initArgusWorker initializes the Argus worker for Redis integration.
-func initArgusWorker(ctx context.Context, cfg daemonConfig, clamScanner *scanner.ClamAVScanner, logger *slog.Logger) (*argus.Worker, error) {
+// startArgusWorker starts consuming Redis tasks and returns its shutdown function.
+func startArgusWorker(ctx context.Context, cfg daemonConfig, clamScanner *scanner.ClamAVScanner, logger *slog.Logger) (func(), error) {
+	storageCfg := resolveSkillStorageConfig(cfg, os.Getenv)
 	logger.Info("initializing Argus worker",
 		slog.String("redis_addr", cfg.RedisAddr),
 		slog.String("redis_prefix", cfg.RedisPrefix),
-		slog.String("gcs_bucket", cfg.GCSBucket),
+		slog.String("storage_backend", storageCfg.Backend),
+		slog.String("storage_bucket", storageCfg.Bucket),
 	)
+
+	// In-flight jobs drain after SIGTERM and may still need an OAuth refresh.
+	gcsClient, err := gcs.NewClient(context.WithoutCancel(ctx), storageCfg)
+	if err != nil {
+		return nil, fmt.Errorf("opening skill archive storage: %w", err)
+	}
 
 	// Create Redis client.
 	redisClient, err := internalredis.NewClient(internalredis.Config{
@@ -433,14 +480,12 @@ func initArgusWorker(ctx context.Context, cfg daemonConfig, clamScanner *scanner
 		WriteTimeout: 5 * time.Second,
 	})
 	if err != nil {
+		_ = gcsClient.Close()
 		return nil, fmt.Errorf("creating redis client: %w", err)
 	}
-
-	// Open the archive store used for this worker's tenant-bound reads.
-	gcsClient, err := gcs.NewClient(ctx, skillStorageConfig(cfg))
-	if err != nil {
+	closeClients := func() {
 		_ = redisClient.Close()
-		return nil, fmt.Errorf("opening skill archive storage: %w", err)
+		_ = gcsClient.Close()
 	}
 
 	// Create Trivy scanner for Argus (local mode).
@@ -489,12 +534,17 @@ func initArgusWorker(ctx context.Context, cfg daemonConfig, clamScanner *scanner
 		logger,
 	)
 	if err != nil {
-		_ = redisClient.Close()
-		_ = gcsClient.Close()
+		closeClients()
 		return nil, fmt.Errorf("creating argus worker: %w", err)
 	}
-
-	return worker, nil
+	if err := worker.Start(ctx); err != nil {
+		closeClients()
+		return nil, err
+	}
+	return func() {
+		worker.Stop()
+		closeClients()
+	}, nil
 }
 
 // clamAVScannerAdapter adapts ClamAVScanner to the argus.ClamAVScanner interface.

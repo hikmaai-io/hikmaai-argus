@@ -389,7 +389,7 @@ func TestClient_Download_Integration(t *testing.T) {
 	// This test requires a test file to be uploaded to the bucket.
 	// gs://{bucket}/test/integration-test.txt
 	ctx := context.Background()
-	result, err := client.Download(ctx, "test/integration-test.txt", "test-job", "")
+	result, err := client.Download(ctx, "test/integration-test.txt", "test-job")
 	if err != nil {
 		t.Fatalf("Download() error = %v", err)
 	}

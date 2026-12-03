@@ -33,7 +33,7 @@ func TestDownload_SizeCapExceeded(t *testing.T) {
 		t.Fatalf("NewClient: %v", err)
 	}
 
-	_, err = client.Download(context.Background(), "org/file.bin", "job-1", "")
+	_, err = client.Download(context.Background(), "org/file.bin", "job-1")
 	if err == nil {
 		t.Fatal("expected size limit error, got nil")
 	}
@@ -63,7 +63,7 @@ func TestDownload_WithinSizeCap(t *testing.T) {
 		t.Fatalf("NewClient: %v", err)
 	}
 
-	res, err := client.Download(context.Background(), "org/file.bin", "job-1", "")
+	res, err := client.Download(context.Background(), "org/file.bin", "job-1")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

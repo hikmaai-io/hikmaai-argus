@@ -13,7 +13,10 @@ import (
 
 // jobIDPattern restricts job IDs to safe characters so they can be used in
 // filesystem paths and Redis keys without traversal or injection risk.
-var jobIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+var (
+	jobIDPattern         = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	archiveSHA256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
 
 // ScannerName represents a supported scanner type.
 type ScannerName string
@@ -75,7 +78,8 @@ type TaskMessage struct {
 	// The configured provider accepts gs:// or s3:// and pins the bucket and tenant.
 	GCSURI string `json:"gcs_uri"`
 
-	// ArchiveSHA256 is the producing worker's SHA-256 of the raw ZIP bytes.
+	// ArchiveSHA256 is the expected lowercase hex SHA-256 digest of the archive bytes.
+	// When supplied by the producer, the downloaded archive must match before scanning.
 	ArchiveSHA256 string `json:"archive_sha256,omitempty"`
 
 	// Scanners is the list of scanners to run (e.g., ["trivy", "clamav"]).
@@ -107,6 +111,9 @@ func (m *TaskMessage) Validate() error {
 	}
 	if m.GCSURI == "" {
 		return errors.New("gcs_uri is required")
+	}
+	if m.ArchiveSHA256 != "" && !archiveSHA256Pattern.MatchString(m.ArchiveSHA256) {
+		return errors.New("archive_sha256 must be 64 lowercase hex characters")
 	}
 	if len(m.Scanners) == 0 {
 		return errors.New("at least one scanner is required")

@@ -5,6 +5,7 @@ package argus
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -341,7 +342,12 @@ func (w *Worker) processTask(ctx context.Context, logger *slog.Logger, task *Tas
 
 	// Read the archive from the configured bucket.
 	logger.Info("downloading skill archive", slog.String("gcs_uri", task.GCSURI))
-	downloadResult, err := w.gcsClient.DownloadFromURI(taskCtx, task.GCSURI, task.JobID, task.ArchiveSHA256)
+	// Retries can overlap. Keep the verified bytes and cleanup private to this attempt.
+	attemptID := task.JobID + "-" + rand.Text()
+	if w.config.CleanupOnComplete {
+		defer w.gcsClient.CleanupJobDir(attemptID)
+	}
+	downloadResult, err := w.gcsClient.DownloadFromURIWithDigest(taskCtx, task.GCSURI, attemptID, task.ArchiveSHA256)
 	if err != nil {
 		// Check if error is due to cancellation.
 		if w.isCancelled(taskCtx, cancelListener) {
@@ -413,11 +419,6 @@ func (w *Worker) processTask(ctx context.Context, logger *slog.Logger, task *Tas
 		status = "partial"
 	}
 	w.publishCompletion(ctx, task.JobID, status, results)
-
-	// Cleanup.
-	if w.config.CleanupOnComplete {
-		_ = w.gcsClient.CleanupJobDir(task.JobID)
-	}
 
 	elapsed := time.Since(startTime)
 	logger.Info("task completed",

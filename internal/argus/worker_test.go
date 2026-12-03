@@ -5,9 +5,24 @@ package argus
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/hikmaai-io/hikmaai-argus/internal/gcs"
+	internalredis "github.com/hikmaai-io/hikmaai-argus/internal/redis"
+	"github.com/hikmaai-io/hikmaai-argus/internal/types"
 )
 
 func TestWorkerConfig_Validate(t *testing.T) {
@@ -377,5 +392,141 @@ func TestCancellationListener_SignalReceived(t *testing.T) {
 		// Expected.
 	default:
 		t.Error("Done() channel should be closed after Stop()")
+	}
+}
+
+type countingClamAVScanner struct {
+	calls atomic.Int32
+}
+
+func (c *countingClamAVScanner) ScanFile(_ context.Context, path string) (*types.ScanResult, error) {
+	c.calls.Add(1)
+	return &types.ScanResult{FilePath: path, Status: types.ScanStatusClean}, nil
+}
+
+func (c *countingClamAVScanner) ScanDirectory(_ context.Context, path string) ([]*types.ScanResult, error) {
+	c.calls.Add(1)
+	return []*types.ScanResult{{FilePath: path, Status: types.ScanStatusClean}}, nil
+}
+
+func TestWorker_ProcessTask_ArchiveSHA256(t *testing.T) {
+	mr := miniredis.RunT(t)
+	redisClient, err := internalredis.NewClient(internalredis.Config{
+		Addr:   mr.Addr(),
+		Prefix: "test:",
+	})
+	if err != nil {
+		t.Fatalf("NewClient(redis) error = %v", err)
+	}
+	defer redisClient.Close()
+
+	const payload = "plain skill file content"
+	sum := sha256.Sum256([]byte(payload))
+	goodDigest := hex.EncodeToString(sum[:])
+
+	storageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, payload)
+	}))
+	defer storageSrv.Close()
+
+	downloadDir := t.TempDir()
+	gcsClient, err := gcs.NewClient(context.Background(), gcs.Config{
+		Backend:     "gcs",
+		Bucket:      "skills",
+		Endpoint:    storageSrv.URL,
+		DownloadDir: downloadDir,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(gcs) error = %v", err)
+	}
+	defer gcsClient.Close()
+
+	clam := &countingClamAVScanner{}
+	runner := NewRunner(RunnerConfig{ClamAVScanner: clam})
+	worker, err := NewWorker(
+		WorkerConfig{
+			TaskQueue:         "argus_task_queue",
+			ConsumerGroup:     "argus-workers",
+			ConsumerName:      "test-worker",
+			CompletionPrefix:  "argus_completion",
+			CleanupOnComplete: true,
+		},
+		redisClient,
+		gcsClient,
+		runner,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+	)
+	if err != nil {
+		t.Fatalf("NewWorker() error = %v", err)
+	}
+
+	ctx := context.Background()
+
+	// Case 1: Mismatched digest must fail task before scanning and leave no published file.
+	badTask := &TaskMessage{
+		JobID:          "job-digest-bad",
+		ReportID:       "report-1",
+		OrganizationID: "org-1",
+		GCSURI:         "gs://skills/org-1/skills/file.txt",
+		ArchiveSHA256:  strings.Repeat("f", 64),
+		Scanners:       []string{string(ScannerClamAV)},
+	}
+	worker.processTask(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)), badTask)
+
+	if clam.calls.Load() != 0 {
+		t.Fatalf("scanner invoked %d times despite digest mismatch", clam.calls.Load())
+	}
+	if entries, err := os.ReadDir(downloadDir); err != nil || len(entries) != 0 {
+		t.Fatalf("failed download left an attempt on disk: %v, %v", entries, err)
+	}
+	streams, err := redisClient.Redis().XRange(ctx, redisClient.PrefixedKey("argus_completion:"+badTask.JobID), "-", "+").Result()
+	if err != nil || len(streams) != 1 {
+		t.Fatalf("expected 1 completion signal for badTask, got %d (err=%v)", len(streams), err)
+	}
+	var badSig CompletionSignal
+	if err := json.Unmarshal([]byte(streams[0].Values["data"].(string)), &badSig); err != nil {
+		t.Fatalf("unmarshal completion signal: %v", err)
+	}
+	if badSig.Status != "failed" {
+		t.Fatalf("badTask status = %q, want failed", badSig.Status)
+	}
+
+	// Case 2: Matching digest downloads, verifies, scans, and completes.
+	goodTask := &TaskMessage{
+		JobID:          "job-digest-good",
+		ReportID:       "report-2",
+		OrganizationID: "org-1",
+		GCSURI:         "gs://skills/org-1/skills/file.txt",
+		ArchiveSHA256:  goodDigest,
+		Scanners:       []string{string(ScannerClamAV)},
+	}
+	worker.processTask(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)), goodTask)
+
+	if clam.calls.Load() != 1 {
+		t.Fatalf("scanner calls = %d, want 1", clam.calls.Load())
+	}
+	streams, err = redisClient.Redis().XRange(ctx, redisClient.PrefixedKey("argus_completion:"+goodTask.JobID), "-", "+").Result()
+	if err != nil || len(streams) != 1 {
+		t.Fatalf("expected 1 completion signal for goodTask, got %d (err=%v)", len(streams), err)
+	}
+	var goodSig CompletionSignal
+	if err := json.Unmarshal([]byte(streams[0].Values["data"].(string)), &goodSig); err != nil {
+		t.Fatalf("unmarshal completion signal: %v", err)
+	}
+	if goodSig.Status != "completed" {
+		t.Fatalf("goodTask status = %q, want completed", goodSig.Status)
+	}
+	if entries, err := os.ReadDir(downloadDir); err != nil || len(entries) != 0 {
+		t.Fatalf("completed scan left an attempt on disk: %v, %v", entries, err)
+	}
+
+	// Retained downloads from two deliveries of the same job must stay independent.
+	worker.config.CleanupOnComplete = false
+	for range 2 {
+		worker.processTask(ctx, worker.logger, goodTask)
+	}
+	archives, err := filepath.Glob(filepath.Join(downloadDir, "*", "file.txt"))
+	if err != nil || len(archives) != 2 {
+		t.Fatalf("expected one verified archive per delivery, got %v, %v", archives, err)
 	}
 }
